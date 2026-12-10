@@ -1,0 +1,16 @@
+{
+  "name": "kucing-sholeh",
+  "version": "1.0.0",
+  "description": "Kucing Sholeh — online synced PWA backed by Render and Neon Postgres",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
+}

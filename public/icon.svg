@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffe7c2"/>
+      <stop offset="100%" stop-color="#fff6ea"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f5a542"/>
+      <stop offset="100%" stop-color="#e8902c"/>
+    </linearGradient>
+  </defs>
+  <!-- Background -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="98" fill="none" stroke="#e8902c" stroke-width="14" opacity="0.35"/>
+
+  <!-- Left Ear -->
+  <path d="M126 226 L108 104 Q106 86 124 94 L218 152 Z" fill="url(#fur)" stroke="#c56a14" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M138 202 L128 124 L194 162 Z" fill="#f7b2b8"/>
+
+  <!-- Right Ear -->
+  <path d="M386 226 L404 104 Q406 86 388 94 L294 152 Z" fill="url(#fur)" stroke="#c56a14" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M374 202 L384 124 L318 162 Z" fill="#f7b2b8"/>
+
+  <!-- Head (Faceless: NO eyes, NO mouth) -->
+  <ellipse cx="256" cy="282" rx="148" ry="126" fill="url(#fur)" stroke="#c56a14" stroke-width="10"/>
+
+  <!-- Forehead Tabby Stripes -->
+  <path d="M256 164 L256 208" stroke="#c56a14" stroke-width="14" stroke-linecap="round"/>
+  <path d="M222 172 L230 208" stroke="#c56a14" stroke-width="12" stroke-linecap="round"/>
+  <path d="M290 172 L282 208" stroke="#c56a14" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- Soft Cream Cheek Patch -->
+  <ellipse cx="256" cy="316" rx="76" ry="52" fill="#fff3df" opacity="0.72"/>
+
+  <!-- Pink Nose -->
+  <path d="M236 286 Q256 278 276 286 Q272 308 256 312 Q240 308 236 286 Z" fill="#e87a8a" stroke="#c45869" stroke-width="4" stroke-linejoin="round"/>
+
+  <!-- Whiskers Left -->
+  <line x1="168" y1="286" x2="76" y2="270" stroke="#7a4a24" stroke-width="9" stroke-linecap="round"/>
+  <line x1="166" y1="306" x2="72" y2="306" stroke="#7a4a24" stroke-width="9" stroke-linecap="round"/>
+  <line x1="172" y1="326" x2="84" y2="342" stroke="#7a4a24" stroke-width="9" stroke-linecap="round"/>
+
+  <!-- Whiskers Right -->
+  <line x1="344" y1="286" x2="436" y2="270" stroke="#7a4a24" stroke-width="9" stroke-linecap="round"/>
+  <line x1="346" y1="306" x2="440" y2="306" stroke="#7a4a24" stroke-width="9" stroke-linecap="round"/>
+  <line x1="340" y1="326" x2="428" y2="342" stroke="#7a4a24" stroke-width="9" stroke-linecap="round"/>
+</svg>
