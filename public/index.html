@@ -3375,6 +3375,9 @@ const FTC_SOUNDS = {
 
   function save() {
     localStorage.setItem(STORE, JSON.stringify(data));
+    if (typeof window.__ftcSyncPush === 'function') {
+      window.__ftcSyncPush();
+    }
   }
 
   let data = load();
@@ -7719,6 +7722,7 @@ const FTC_SOUNDS = {
   (function initOnlineSync() {
     const PASSCODE_KEY = 'ftc_family_passcode';
     let lastSyncedUpdatedAt = null;
+    let localDirtyRev = 0;
     let pushInFlight = false;
     let pendingPush = false;
     let pollTimer = null;
@@ -7810,6 +7814,11 @@ const FTC_SOUNDS = {
       data = normalizeData(Object.assign({}, data, remoteState, { soundOn: localSound }));
       localStorage.setItem(STORE, JSON.stringify(data));
       lastSyncedUpdatedAt = updatedAt || lastSyncedUpdatedAt;
+      if (data.cat && data.cat.name) {
+        if (S.screen === 'create' || (S.screen === 'pin' && S.pinMode === 'set' && data.pin)) {
+          S.screen = 'home';
+        }
+      }
       if (data.cat && data.cat.color && data.cat.color !== prevColor) {
         ART.ensureCoatRigs(data.cat.color, () => { lastCatKey = null; render(); });
       }
@@ -7819,6 +7828,7 @@ const FTC_SOUNDS = {
     async function pushState() {
       const code = getPasscode();
       if (!code) return;
+      localDirtyRev++;
       if (pushInFlight) {
         pendingPush = true;
         return;
@@ -7859,6 +7869,7 @@ const FTC_SOUNDS = {
     async function pullState(isInitial) {
       const code = getPasscode();
       if (!code || pushInFlight) return;
+      const revAtStart = localDirtyRev;
       try {
         const res = await fetch('/api/state', {
           method: 'GET',
@@ -7871,6 +7882,7 @@ const FTC_SOUNDS = {
         }
         if (!res.ok) return;
         const body = await res.json();
+        if (revAtStart !== localDirtyRev || pushInFlight) return;
         if (body && body.state && body.updated_at) {
           if (body.updated_at !== lastSyncedUpdatedAt) {
             applyRemoteState(body.state, body.updated_at);
@@ -7960,37 +7972,6 @@ const FTC_SOUNDS = {
 
     bootOnline();
   })();
-
-  window.FTC = {
-    now,
-    setNow(iso) { clockOverride = iso || null; ensureDay(); render(); },
-    clearNow() { clockOverride = null; ensureDay(); render(); },
-    napNow() { eatingUntil = 0; wakingUntil = 0; clearTimeout(eatTimer); playStartedAt = Date.now() - NAP_MS - 1; render(); },
-    setPlayElapsed(ms) { eatingUntil = 0; wakingUntil = 0; clearTimeout(eatTimer); playStartedAt = Date.now() - ms; scheduleNap(); render(); },
-    wake() { startPlay(); render(); },
-    get data() { return data; },
-    get screen() { return S.screen; },
-    get forgotQ() { return S.fq; },
-    get mood() { return moodState(); },
-    get selectedKid() { return S.kid; },
-    get feedCost() { return FEED_COST; },
-    get happiness() { return happinessValue(); },
-    get happyEarned() { return Number(data.happyEarned) || 0; },
-    get act() { return S.act || 'idle'; },
-    get playPose() { return playPose || 'idle'; },
-    get soundOn() { return data.soundOn !== false; },
-    get audioUnlocked() { return audioUnlocked; },
-    unlockAudio,
-    setSoundOn(on) { data.soundOn = !!on; if (!data.soundOn) stopAllSound(); else unlockAudio(); save(); lastSoundMood = null; render(); },
-    get times() {
-      const t = Prayers.compute(now(), data.prayerAdjust);
-      const o = {};
-      Prayers.NAMES.forEach(k => { o[k] = Prayers.formatHM(t[k]); });
-      o.ramadan = t.ramadan;
-      return o;
-    },
-    get rawTimes() { return Prayers.compute(now(), data.prayerAdjust); }
-  };
 })();
 
 </script>
