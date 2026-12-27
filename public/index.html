@@ -3387,8 +3387,15 @@ const FTC_SOUNDS = {
     }
   }
 
+  function saveLocalOnly() {
+    localStorage.setItem(STORE, JSON.stringify(data));
+  }
+
   function save() {
     localStorage.setItem(STORE, JSON.stringify(data));
+    if (typeof window.__ftcSyncPush === 'function') {
+      window.__ftcSyncPush();
+    }
   }
 
   let data = load();
@@ -3515,7 +3522,10 @@ const FTC_SOUNDS = {
       KIDS.forEach(kid => { data.garden.plants[kid.id] = { study: 0, ngaji: 0 }; });
       changed = true;
     }
-    if (changed) save();
+    if (changed) {
+      if (window.__ftcSyncReady === false) saveLocalOnly();
+      else save();
+    }
   }
 
   function esc(s) {
@@ -7804,7 +7814,7 @@ const FTC_SOUNDS = {
     get soundOn() { return data.soundOn !== false; },
     get audioUnlocked() { return audioUnlocked; },
     unlockAudio,
-    setSoundOn(on) { data.soundOn = !!on; if (!data.soundOn) stopAllSound(); else unlockAudio(); save(); lastSoundMood = null; render(); },
+    setSoundOn(on) { data.soundOn = !!on; if (!data.soundOn) stopAllSound(); else unlockAudio(); saveLocalOnly(); lastSoundMood = null; render(); },
     get times() {
       const t = Prayers.compute(now(), data.prayerAdjust);
       const o = {};
@@ -7817,11 +7827,14 @@ const FTC_SOUNDS = {
 
   (function initOnlineSync() {
     const PASSCODE_KEY = 'ftc_family_passcode';
+    let initialSynced = false;
+    let lastSyncedRev = null;
     let lastSyncedUpdatedAt = null;
     let localDirtyRev = 0;
     let pushInFlight = false;
     let pendingPush = false;
     let pollTimer = null;
+    window.__ftcSyncReady = false;
 
     // Register minimal PWA service worker
     if ('serviceWorker' in navigator) {
@@ -7897,18 +7910,22 @@ const FTC_SOUNDS = {
         happiness: data.happiness,
         happyEarned: data.happyEarned,
         happyDay: data.happyDay,
+        happySlot: data.happySlot,
         decor: data.decor,
         toysOwned: data.toysOwned,
         garden: data.garden
       };
     }
 
-    function applyRemoteState(remoteState, updatedAt) {
+    function applyRemoteState(remoteState, updatedAt, rev) {
       if (!remoteState || typeof remoteState !== 'object') return;
       const localSound = data.soundOn;
       const prevColor = data.cat && data.cat.color;
       data = normalizeData(Object.assign({}, data, remoteState, { soundOn: localSound }));
       localStorage.setItem(STORE, JSON.stringify(data));
+      if (typeof rev === 'number' && Number.isFinite(rev)) {
+        lastSyncedRev = rev;
+      }
       lastSyncedUpdatedAt = updatedAt || lastSyncedUpdatedAt;
       if (data.cat && data.cat.name) {
         if (S.screen === 'create' || (S.screen === 'pin' && S.pinMode === 'set' && data.pin)) {
@@ -7923,7 +7940,7 @@ const FTC_SOUNDS = {
 
     async function pushState() {
       const code = getPasscode();
-      if (!code) return;
+      if (!code || !initialSynced || lastSyncedRev === null) return;
       localDirtyRev++;
       if (pushInFlight) {
         pendingPush = true;
@@ -7938,15 +7955,32 @@ const FTC_SOUNDS = {
             'Content-Type': 'application/json',
             'x-family-passcode': code
           },
-          body: JSON.stringify({ state: extractSharedState() })
+          body: JSON.stringify({
+            state: extractSharedState(),
+            base_rev: lastSyncedRev
+          })
         });
         if (res.status === 401) {
           clearPasscode();
           showAuthGate('Passcode expired or changed. Please re-enter.');
           return;
         }
+        if (res.status === 409) {
+          // Server has a newer revision — adopt server state instead of overwriting it
+          pendingPush = false;
+          const body = await res.json().catch(() => null);
+          if (body && body.state) {
+            applyRemoteState(body.state, body.updated_at, body.rev);
+          } else if (body && typeof body.rev === 'number') {
+            lastSyncedRev = body.rev;
+          }
+          return;
+        }
         if (res.ok) {
           const body = await res.json();
+          if (body && typeof body.rev === 'number') {
+            lastSyncedRev = body.rev;
+          }
           if (body && body.updated_at) {
             lastSyncedUpdatedAt = body.updated_at;
           }
@@ -7964,12 +7998,13 @@ const FTC_SOUNDS = {
 
     async function pullState(isInitial) {
       const code = getPasscode();
-      if (!code || pushInFlight) return;
+      if (!code || (!isInitial && pushInFlight)) return;
       const revAtStart = localDirtyRev;
       try {
         const res = await fetch('/api/state', {
           method: 'GET',
-          headers: { 'x-family-passcode': code }
+          headers: { 'x-family-passcode': code },
+          cache: 'no-store'
         });
         if (res.status === 401) {
           clearPasscode();
@@ -7978,14 +8013,30 @@ const FTC_SOUNDS = {
         }
         if (!res.ok) return;
         const body = await res.json();
-        if (revAtStart !== localDirtyRev || pushInFlight) return;
-        if (body && body.state && body.updated_at) {
-          if (body.updated_at !== lastSyncedUpdatedAt) {
-            applyRemoteState(body.state, body.updated_at);
+        const remoteRev = body && typeof body.rev === 'number' ? body.rev : null;
+        if (isInitial) {
+          if (body && body.state) {
+            applyRemoteState(body.state, body.updated_at, remoteRev !== null ? remoteRev : 1);
+            initialSynced = true;
+            window.__ftcSyncReady = true;
+          } else {
+            lastSyncedRev = remoteRev !== null ? remoteRev : 0;
+            initialSynced = true;
+            window.__ftcSyncReady = true;
+            // Only seed a fresh DB if this device actually has a created cat
+            if (data.cat && data.cat.name) {
+              await pushState();
+            }
           }
-        } else if (isInitial) {
-          // First-ever device connecting to a fresh DB: seed server with current state
-          await pushState();
+          return;
+        }
+        if (revAtStart !== localDirtyRev || pushInFlight) return;
+        if (body && body.state) {
+          const revChanged = remoteRev !== null && remoteRev !== lastSyncedRev;
+          const tsChanged = body.updated_at && body.updated_at !== lastSyncedUpdatedAt;
+          if (revChanged || tsChanged) {
+            applyRemoteState(body.state, body.updated_at, remoteRev);
+          }
         }
       } catch (e) {
         // Ignore transient network errors during polling
@@ -7998,14 +8049,14 @@ const FTC_SOUNDS = {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(() => {
         if (document.visibilityState === 'visible') {
-          pullState(false);
+          pullState(!initialSynced);
         }
       }, 5000);
     }
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && getPasscode()) {
-        pullState(false);
+        pullState(!initialSynced);
       }
     });
 
