@@ -30,6 +30,11 @@
 .wake-dots span:nth-child(2){animation-delay:.2s}
 .wake-dots span:nth-child(3){animation-delay:.4s}
 @keyframes wake-bounce{0%,80%,100%{transform:scale(.6);opacity:.4}40%{transform:scale(1.1);opacity:1}}
+.sync-pill{position:fixed;right:10px;bottom:calc(8px + env(safe-area-inset-bottom));z-index:900;display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;background:rgba(255,250,242,.92);border:1.5px solid #e5d3b3;box-shadow:0 2px 8px rgba(58,42,40,.1);font-size:11px;font-weight:800;color:#6d5848;line-height:1;cursor:pointer;backdrop-filter:blur(4px)}
+.sync-pill:active{transform:scale(.96)}
+.sync-dot{width:7px;height:7px;border-radius:50%;background:#3d8f74;flex:none}
+.sync-pill.syncing .sync-dot{background:#e8902c}
+.sync-pill.offline .sync-dot{background:#d1495b}
 
 :root{
   --ink:#3a2a28;--bg:#fff6ea;--card:#fff;--muted:#7a6a62;
@@ -7791,6 +7796,7 @@ const FTC_SOUNDS = {
   }
   requestAnimationFrame(roamLoop);
 
+  window.__ftcSyncReady = false;
   ART.ensureCoatRigs(data.cat.color, () => { lastCatKey = null; render(); });
   firstScreen();
 
@@ -7826,21 +7832,73 @@ const FTC_SOUNDS = {
   };
 
   (function initOnlineSync() {
+    const SYNC_VERSION = 3;
     const PASSCODE_KEY = 'ftc_family_passcode';
+    const SYNC_META_KEY = 'ftc_sync_meta_v3';
     let initialSynced = false;
     let lastSyncedRev = null;
     let lastSyncedUpdatedAt = null;
+    let lastSyncedState = null;
+    let hasUnsyncedLocal = false;
     let localDirtyRev = 0;
     let pushInFlight = false;
     let pendingPush = false;
+    let retryTimer = null;
+    let retryDelayMs = 3000;
     let pollTimer = null;
     window.__ftcSyncReady = false;
+
+    function deepClone(obj) {
+      return obj ? JSON.parse(JSON.stringify(obj)) : null;
+    }
+
+    function loadSyncMeta() {
+      try {
+        const raw = localStorage.getItem(SYNC_META_KEY);
+        if (!raw) return;
+        const m = JSON.parse(raw);
+        if (m && typeof m === 'object') {
+          if (typeof m.rev === 'number' && Number.isFinite(m.rev)) lastSyncedRev = m.rev;
+          if (typeof m.updatedAt === 'string') lastSyncedUpdatedAt = m.updatedAt;
+          if (m.baseState && typeof m.baseState === 'object') lastSyncedState = m.baseState;
+          hasUnsyncedLocal = Boolean(m.dirty);
+        }
+      } catch (e) {}
+    }
+
+    function saveSyncMeta() {
+      try {
+        localStorage.setItem(SYNC_META_KEY, JSON.stringify({
+          rev: lastSyncedRev,
+          updatedAt: lastSyncedUpdatedAt,
+          dirty: hasUnsyncedLocal,
+          baseState: lastSyncedState
+        }));
+      } catch (e) {}
+    }
+
+    loadSyncMeta();
 
     // Register minimal PWA service worker
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
         navigator.serviceWorker.register('/sw.js').catch(() => {});
       });
+    }
+
+    // Tiny unobtrusive Sync Status Pill (tappable to force sync)
+    const syncPill = document.createElement('button');
+    syncPill.type = 'button';
+    syncPill.id = 'ftcSyncPill';
+    syncPill.className = 'sync-pill syncing';
+    syncPill.title = 'Tap to sync now';
+    syncPill.innerHTML = '<span class="sync-dot"></span><span class="sync-txt">Syncing…</span>';
+    document.body.appendChild(syncPill);
+    const syncTxt = syncPill.querySelector('.sync-txt');
+
+    function setSyncStatus(mode, text) {
+      syncPill.className = 'sync-pill ' + mode;
+      syncTxt.textContent = text;
     }
 
     // Create Cold-Start Wake-up Overlay
@@ -7917,8 +7975,164 @@ const FTC_SOUNDS = {
       };
     }
 
-    function applyRemoteState(remoteState, updatedAt, rev) {
+    function eqJson(a, b) {
+      return JSON.stringify(a) === JSON.stringify(b);
+    }
+
+    function claimRank(c) {
+      if (!c || typeof c !== 'object') return 0;
+      if (c.status === 'approved') return 3;
+      if (c.status === 'waiting') return 2;
+      if (c.status === 'rejected') return 1;
+      return 0;
+    }
+
+    // Conflict-safe 3-way merge: rebases local changes onto latest remote state without losing claims or paws
+    function threeWayMerge(base, local, remote) {
+      const b = base && typeof base === 'object' ? base : null;
+      const l = local && typeof local === 'object' ? local : {};
+      const r = remote && typeof remote === 'object' ? remote : {};
+      const out = deepClone(r);
+
+      // 1. Settings & metadata (3-way per field; never wipe a created cat)
+      ['pin', 'pawValues', 'prayerAdjust', 'tasks'].forEach((field) => {
+        if (b && !eqJson(l[field], b[field]) && eqJson(r[field], b[field])) {
+          out[field] = deepClone(l[field]);
+        } else if (b && !eqJson(l[field], b[field]) && l[field] !== undefined) {
+          out[field] = deepClone(l[field]);
+        }
+      });
+      if (l.cat && l.cat.name) {
+        if (!r.cat || !r.cat.name || (b && !eqJson(l.cat, b.cat))) {
+          out.cat = deepClone(l.cat);
+        }
+      }
+
+      // 2. Day & claims (newer calendar day wins; same day 3-way merges each claim key)
+      const rDay = typeof r.day === 'string' ? r.day : '';
+      const lDay = typeof l.day === 'string' ? l.day : '';
+      if (rDay && lDay && rDay > lDay) {
+        out.day = r.day;
+        out.claims = deepClone(r.claims || {});
+      } else if (rDay && lDay && lDay > rDay) {
+        out.day = l.day;
+        out.claims = deepClone(l.claims || {});
+      } else {
+        out.day = rDay || lDay || null;
+        const bClaims = (b && b.day === out.day && b.claims) || {};
+        const lClaims = (l.claims && typeof l.claims === 'object') ? l.claims : {};
+        const rClaims = (r.claims && typeof r.claims === 'object') ? r.claims : {};
+        const mergedClaims = {};
+        const allKeys = new Set([
+          ...Object.keys(bClaims),
+          ...Object.keys(lClaims),
+          ...Object.keys(rClaims)
+        ]);
+        allKeys.forEach((k) => {
+          const bc = bClaims[k];
+          const lc = lClaims[k];
+          const rc = rClaims[k];
+          const lChanged = b ? !eqJson(lc, bc) : lc !== undefined;
+          const rChanged = b ? !eqJson(rc, bc) : rc !== undefined;
+          if (lChanged && !rChanged) {
+            if (lc !== undefined) mergedClaims[k] = deepClone(lc);
+          } else if (!lChanged && rChanged) {
+            if (rc !== undefined) mergedClaims[k] = deepClone(rc);
+          } else if (!lChanged && !rChanged) {
+            if (rc !== undefined) mergedClaims[k] = deepClone(rc);
+          } else {
+            // Both sides modified the same claim key: higher status rank wins (approved > waiting > rejected)
+            const chosen = claimRank(lc) >= claimRank(rc) ? lc : rc;
+            if (chosen !== undefined) mergedClaims[k] = deepClone(chosen);
+          }
+        });
+        out.claims = mergedClaims;
+      }
+
+      // 3. Paws (preserve delta from base so concurrent earns & feeds both count)
+      const bPaws = b ? Number(b.paws) : NaN;
+      const lPaws = Number(l.paws);
+      const rPaws = Number(r.paws);
+      if (Number.isFinite(bPaws) && Number.isFinite(lPaws) && Number.isFinite(rPaws)) {
+        out.paws = Math.max(0, Math.floor(rPaws + (lPaws - bPaws)));
+      } else if (Number.isFinite(lPaws) && Number.isFinite(rPaws)) {
+        out.paws = Math.max(0, Math.floor(Math.max(rPaws, lPaws)));
+      } else if (Number.isFinite(rPaws)) {
+        out.paws = Math.max(0, Math.floor(rPaws));
+      } else if (Number.isFinite(lPaws)) {
+        out.paws = Math.max(0, Math.floor(lPaws));
+      }
+
+      // 4. Decor & Toys (union owned so purchases are never lost; 3-way equipped)
+      const rDecor = r.decor && typeof r.decor === 'object' ? r.decor : { owned: ['rug_sage'], equipped: {} };
+      const lDecor = l.decor && typeof l.decor === 'object' ? l.decor : { owned: ['rug_sage'], equipped: {} };
+      const bDecor = b && b.decor && typeof b.decor === 'object' ? b.decor : null;
+      const ownedDecor = Array.from(new Set([
+        ...(Array.isArray(rDecor.owned) ? rDecor.owned : []),
+        ...(Array.isArray(lDecor.owned) ? lDecor.owned : [])
+      ]));
+      const eq = Object.assign({}, rDecor.equipped || {});
+      ['rug', 'garland', 'extra'].forEach((slot) => {
+        const lv = lDecor.equipped && lDecor.equipped[slot];
+        const bv = bDecor && bDecor.equipped && bDecor.equipped[slot];
+        if (lv && bDecor && lv !== bv) eq[slot] = lv;
+      });
+      out.decor = { owned: ownedDecor, equipped: eq };
+
+      out.toysOwned = Array.from(new Set([
+        ...(Array.isArray(r.toysOwned) ? r.toysOwned : []),
+        ...(Array.isArray(l.toysOwned) ? l.toysOwned : [])
+      ]));
+
+      // 5. Garden (newer week wins; same week keeps highest stage per plant)
+      const rG = r.garden && typeof r.garden === 'object' ? r.garden : null;
+      const lG = l.garden && typeof l.garden === 'object' ? l.garden : null;
+      if (rG && lG) {
+        if (rG.week && lG.week && rG.week > lG.week) {
+          out.garden = deepClone(rG);
+        } else if (rG.week && lG.week && lG.week > rG.week) {
+          out.garden = deepClone(lG);
+        } else {
+          const plants = {};
+          const kids = new Set([
+            ...Object.keys(rG.plants || {}),
+            ...Object.keys(lG.plants || {})
+          ]);
+          kids.forEach((kid) => {
+            const rp = (rG.plants && rG.plants[kid]) || {};
+            const lp = (lG.plants && lG.plants[kid]) || {};
+            plants[kid] = {
+              study: Math.max(Number(rp.study) || 0, Number(lp.study) || 0),
+              ngaji: Math.max(Number(rp.ngaji) || 0, Number(lp.ngaji) || 0)
+            };
+          });
+          out.garden = {
+            week: rG.week || lG.week,
+            bloomedWeeks: Math.max(Number(rG.bloomedWeeks) || 0, Number(lG.bloomedWeeks) || 0),
+            plants
+          };
+        }
+      }
+
+      // 6. Happiness (newer day wins; same day & slot keeps higher happiness)
+      const rHDay = typeof r.happyDay === 'string' ? r.happyDay : '';
+      const lHDay = typeof l.happyDay === 'string' ? l.happyDay : '';
+      if (lHDay && (!rHDay || lHDay > rHDay)) {
+        out.happyDay = l.happyDay;
+        out.happySlot = l.happySlot || '';
+        out.happiness = l.happiness;
+        out.happyEarned = l.happyEarned;
+      } else if (rHDay === lHDay && (r.happySlot || '') === (l.happySlot || '')) {
+        out.happiness = Math.max(Number(r.happiness) || 0, Number(l.happiness) || 0);
+        out.happyEarned = Math.max(Number(r.happyEarned) || 0, Number(l.happyEarned) || 0);
+      }
+
+      return out;
+    }
+
+    function applyRemoteState(remoteState, updatedAt, rev, opts) {
       if (!remoteState || typeof remoteState !== 'object') return;
+      const o = opts || {};
       const localSound = data.soundOn;
       const prevColor = data.cat && data.cat.color;
       data = normalizeData(Object.assign({}, data, remoteState, { soundOn: localSound }));
@@ -7926,7 +8140,16 @@ const FTC_SOUNDS = {
       if (typeof rev === 'number' && Number.isFinite(rev)) {
         lastSyncedRev = rev;
       }
-      lastSyncedUpdatedAt = updatedAt || lastSyncedUpdatedAt;
+      if (updatedAt) {
+        lastSyncedUpdatedAt = updatedAt;
+      }
+      if (!o.keepDirty) {
+        lastSyncedState = deepClone(extractSharedState());
+        hasUnsyncedLocal = false;
+      } else if (o.baseState) {
+        lastSyncedState = deepClone(o.baseState);
+      }
+      saveSyncMeta();
       if (data.cat && data.cat.name) {
         if (S.screen === 'create' || (S.screen === 'pin' && S.pinMode === 'set' && data.pin)) {
           S.screen = 'home';
@@ -7938,16 +8161,49 @@ const FTC_SOUNDS = {
       render();
     }
 
-    async function pushState() {
+    function scheduleRetry() {
+      if (retryTimer) return;
+      const wait = retryDelayMs;
+      retryDelayMs = Math.min(20000, Math.round(retryDelayMs * 1.6));
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (hasUnsyncedLocal && getPasscode()) {
+          pushState(0);
+        }
+      }, wait);
+    }
+
+    function clearRetry() {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      retryDelayMs = 3000;
+    }
+
+    async function pushState(conflictRetryCount) {
+      const retries = typeof conflictRetryCount === 'number' ? conflictRetryCount : 0;
       const code = getPasscode();
-      if (!code || !initialSynced || lastSyncedRev === null) return;
       localDirtyRev++;
+      hasUnsyncedLocal = true;
+      saveSyncMeta();
+
+      if (!code || !initialSynced || lastSyncedRev === null) {
+        if (code) setSyncStatus('syncing', 'Syncing…');
+        return;
+      }
       if (pushInFlight) {
         pendingPush = true;
         return;
       }
+
       pushInFlight = true;
       pendingPush = false;
+      setSyncStatus('syncing', 'Syncing…');
+
+      const pushedDirtyRev = localDirtyRev;
+      const snapshot = deepClone(extractSharedState());
+
       try {
         const res = await fetch('/api/state', {
           method: 'POST',
@@ -7956,42 +8212,76 @@ const FTC_SOUNDS = {
             'x-family-passcode': code
           },
           body: JSON.stringify({
-            state: extractSharedState(),
+            state: snapshot,
             base_rev: lastSyncedRev
           })
         });
+
         if (res.status === 401) {
           clearPasscode();
+          setSyncStatus('offline', 'Sign in needed');
           showAuthGate('Passcode expired or changed. Please re-enter.');
           return;
         }
+
         if (res.status === 409) {
-          // Server has a newer revision — adopt server state instead of overwriting it
-          pendingPush = false;
           const body = await res.json().catch(() => null);
+          if (body && (body.reason === 'uninitialized_state' || body.reason === 'stale_day') && body.state) {
+            pendingPush = false;
+            clearRetry();
+            applyRemoteState(body.state, body.updated_at, body.rev);
+            setSyncStatus('ok', 'Synced v' + SYNC_VERSION);
+            return;
+          }
+          if (body && body.state && retries < 4) {
+            // 3-way merge our local edits onto the latest server state and retry automatically
+            const merged = threeWayMerge(lastSyncedState, extractSharedState(), body.state);
+            applyRemoteState(merged, body.updated_at, body.rev, {
+              keepDirty: true,
+              baseState: body.state
+            });
+            pushInFlight = false;
+            pendingPush = false;
+            return pushState(retries + 1);
+          }
           if (body && body.state) {
             applyRemoteState(body.state, body.updated_at, body.rev);
-          } else if (body && typeof body.rev === 'number') {
-            lastSyncedRev = body.rev;
           }
+          setSyncStatus('offline', 'Sync conflict · retrying');
+          scheduleRetry();
           return;
         }
+
         if (res.ok) {
-          const body = await res.json();
+          const body = await res.json().catch(() => ({}));
           if (body && typeof body.rev === 'number') {
             lastSyncedRev = body.rev;
           }
           if (body && body.updated_at) {
             lastSyncedUpdatedAt = body.updated_at;
           }
+          lastSyncedState = snapshot;
+          if (localDirtyRev === pushedDirtyRev && !pendingPush) {
+            hasUnsyncedLocal = false;
+          }
+          saveSyncMeta();
+          clearRetry();
+          setSyncStatus('ok', 'Synced v' + SYNC_VERSION);
+          return;
         }
+
+        // Server 5xx (e.g. Render cold start / transient DB issue) — keep dirty & retry
+        setSyncStatus('offline', 'Offline · retrying');
+        scheduleRetry();
       } catch (e) {
-        // Offline or transient error — localStorage still has the latest state
+        // Network error / offline — keep dirty & retry automatically
+        setSyncStatus('offline', 'Offline · retrying');
+        scheduleRetry();
       } finally {
         pushInFlight = false;
-        if (pendingPush) {
+        if (pendingPush && !retryTimer) {
           pendingPush = false;
-          pushState();
+          pushState(0);
         }
       }
     }
@@ -8008,29 +8298,60 @@ const FTC_SOUNDS = {
         });
         if (res.status === 401) {
           clearPasscode();
+          setSyncStatus('offline', 'Sign in needed');
           showAuthGate('Please enter the family passcode.');
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (hasUnsyncedLocal) setSyncStatus('offline', 'Offline · retrying');
+          return;
+        }
         const body = await res.json();
         const remoteRev = body && typeof body.rev === 'number' ? body.rev : null;
+
         if (isInitial) {
           if (body && body.state) {
+            const hasLocalCat = Boolean(data.cat && data.cat.name);
+            if (hasUnsyncedLocal && lastSyncedState && hasLocalCat) {
+              // Merge offline/unsynced local edits onto server state instead of wiping them
+              const merged = threeWayMerge(lastSyncedState, extractSharedState(), body.state);
+              applyRemoteState(merged, body.updated_at, remoteRev !== null ? remoteRev : 1, {
+                keepDirty: true,
+                baseState: body.state
+              });
+              initialSynced = true;
+              window.__ftcSyncReady = true;
+              await pushState(0);
+              return;
+            }
             applyRemoteState(body.state, body.updated_at, remoteRev !== null ? remoteRev : 1);
             initialSynced = true;
             window.__ftcSyncReady = true;
+            setSyncStatus('ok', 'Synced v' + SYNC_VERSION);
           } else {
             lastSyncedRev = remoteRev !== null ? remoteRev : 0;
+            lastSyncedState = null;
             initialSynced = true;
             window.__ftcSyncReady = true;
+            saveSyncMeta();
             // Only seed a fresh DB if this device actually has a created cat
             if (data.cat && data.cat.name) {
-              await pushState();
+              await pushState(0);
+            } else {
+              setSyncStatus('ok', 'Synced v' + SYNC_VERSION);
             }
           }
           return;
         }
-        if (revAtStart !== localDirtyRev || pushInFlight) return;
+
+        // If we have unsynced local edits, never overwrite them from a background poll — push & merge instead
+        if (hasUnsyncedLocal || revAtStart !== localDirtyRev || pushInFlight) {
+          if (hasUnsyncedLocal && !pushInFlight) {
+            pushState(0);
+          }
+          return;
+        }
+
         if (body && body.state) {
           const revChanged = remoteRev !== null && remoteRev !== lastSyncedRev;
           const tsChanged = body.updated_at && body.updated_at !== lastSyncedUpdatedAt;
@@ -8038,25 +8359,62 @@ const FTC_SOUNDS = {
             applyRemoteState(body.state, body.updated_at, remoteRev);
           }
         }
+        setSyncStatus('ok', 'Synced v' + SYNC_VERSION);
       } catch (e) {
-        // Ignore transient network errors during polling
+        if (hasUnsyncedLocal) {
+          setSyncStatus('offline', 'Offline · retrying');
+        }
       }
     }
 
-    window.__ftcSyncPush = pushState;
+    window.__ftcSyncPush = () => pushState(0);
+
+    syncPill.addEventListener('click', () => {
+      if (!getPasscode()) {
+        showAuthGate('');
+        return;
+      }
+      clearRetry();
+      setSyncStatus('syncing', 'Syncing…');
+      if (hasUnsyncedLocal && initialSynced) {
+        pushState(0);
+      } else {
+        pullState(!initialSynced);
+      }
+    });
 
     function startPolling() {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(() => {
         if (document.visibilityState === 'visible') {
-          pullState(!initialSynced);
+          if (hasUnsyncedLocal && initialSynced && !pushInFlight) {
+            pushState(0);
+          } else {
+            pullState(!initialSynced);
+          }
         }
       }, 5000);
     }
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && getPasscode()) {
-        pullState(!initialSynced);
+        clearRetry();
+        if (hasUnsyncedLocal && initialSynced && !pushInFlight) {
+          pushState(0);
+        } else {
+          pullState(!initialSynced);
+        }
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (getPasscode()) {
+        clearRetry();
+        if (hasUnsyncedLocal && initialSynced && !pushInFlight) {
+          pushState(0);
+        } else {
+          pullState(!initialSynced);
+        }
       }
     });
 
@@ -8088,7 +8446,7 @@ const FTC_SOUNDS = {
       }
     });
 
-    // Render Cold-Start Wake-up Check (>1.5s shows "Waking up Mimi...")
+    // Render Cold-Start Wake-up Check (>1.5s shows "Waking up Kucing Sholeh...")
     async function bootOnline() {
       const wakeTimer = setTimeout(() => {
         wakeOverlay.classList.remove('hidden');
@@ -8110,6 +8468,7 @@ const FTC_SOUNDS = {
       wakeOverlay.classList.add('hidden');
 
       if (!getPasscode()) {
+        setSyncStatus('offline', 'Sign in needed');
         showAuthGate('');
       } else {
         await pullState(true);
