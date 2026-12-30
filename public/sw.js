@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ftc-online-v3';
+const CACHE_NAME = 'ftc-online-v4';
 const APP_SHELL = [
   '/',
   '/index.html',
